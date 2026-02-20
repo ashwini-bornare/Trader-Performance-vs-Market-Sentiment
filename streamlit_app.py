@@ -21,8 +21,8 @@ except Exception:
     get_script_run_ctx = None
 
 if get_script_run_ctx is None or get_script_run_ctx() is None:
-    print('\nThis app must be run with Streamlit. Run:')
-    print('    streamlit run streamlit_app.py\n')
+    print('This app must be run with Streamlit. Run:')
+    print('    streamlit run streamlit_app.py')
     sys.exit(0)
 
 
@@ -45,6 +45,11 @@ def prepare_ui_and_data():
     top_n = st.sidebar.slider('Top accounts to show', 5, 50, 20)
 
     load_button = st.sidebar.button('Load & Process')
+    # Persist chosen paths/filters so reruns (e.g., download) can reuse them
+    if load_button:
+        st.session_state['last_params'] = dict(sent_path=sent_path, trades_path=trades_path,
+                                                date_min=str(date_min), date_max=str(date_max), top_n=top_n)
+        st.session_state['loaded'] = True
     return sent_path, trades_path, date_min, date_max, top_n, load_button
 
 
@@ -54,14 +59,26 @@ def main():
     st.title('Trader Performance vs Market Sentiment')
     st.markdown('Interactive dashboard exploring how Fear/Greed relates to trader behaviour and daily PnL.')
 
-    if not load_button:
+    # allow persisted loaded state so reruns (from downloads) do not clear the view
+    loaded_flag = st.session_state.get('loaded', False)
+    if not (load_button or loaded_flag):
         st.info('Use the sidebar and click **Load & Process** to run the analysis.')
         return
 
-    with st.spinner('Loading data...'):
-        sentiment, trades = cached_load(sent_path, trades_path)
-        merged, sentiment = parse_and_merge(sentiment, trades)
-        daily = aggregate_daily(merged)
+    # If we have cached results in session_state from a prior load, reuse them
+    if st.session_state.get('daily') is not None and not load_button:
+        daily = st.session_state['daily']
+        merged = st.session_state['merged']
+        sentiment = st.session_state.get('sentiment')
+    else:
+        with st.spinner('Loading data...'):
+            sentiment, trades = cached_load(sent_path, trades_path)
+            merged, sentiment = parse_and_merge(sentiment, trades)
+            daily = aggregate_daily(merged)
+        # save to session_state so download-button reruns reuse the data
+        st.session_state['daily'] = daily
+        st.session_state['merged'] = merged
+        st.session_state['sentiment'] = sentiment
 
     # prepare session storage for model/cluster outputs
     if 'model_results' not in st.session_state:
@@ -112,12 +129,14 @@ def main():
         pnl_ts = daily.groupby('day')['pnl'].sum().reset_index()
         fig_ts = px.line(pnl_ts, x='day', y='pnl', title='Daily total PnL', markers=True)
         st.plotly_chart(fig_ts, use_container_width=True)
+        st.markdown("**Why this matters**: The daily PnL time series shows aggregate profit/loss across all accounts each day. Look for regime changes, persistent drawdowns, or spikes that coincide with extreme sentiment values. A downward trend suggests deteriorating trader performance overall.")
 
     with col2:
         st.subheader('PnL distribution by Sentiment')
         if 'classification' in daily.columns:
             fig_box = px.box(daily, x='classification', y='pnl', points='outliers', title='Daily PnL by Sentiment')
             st.plotly_chart(fig_box, use_container_width=True)
+            st.markdown("**Why this matters**: This boxplot compares the spread and central tendency of daily PnL across sentiment regimes (e.g., Fear vs Greed). Wider spreads or lower medians on Fear days indicate worse outcomes for traders when sentiment is fearful.")
 
     st.markdown('---')
 
@@ -127,6 +146,7 @@ def main():
         st.subheader('Trades per Day by Sentiment')
         fig_tr = px.box(daily, x='classification', y='trades_count', title='Trades per Day by Sentiment')
         st.plotly_chart(fig_tr, use_container_width=True)
+        st.markdown("**Why this matters**: Changes in trade frequency across sentiment regimes reveal behavioural shifts — e.g., more trades during Greed may indicate overtrading. Monitor whether higher activity correlates with better or worse PnL.")
 
     with c2:
         st.subheader('Top accounts by total PnL')
@@ -137,6 +157,7 @@ def main():
         if not acct.empty:
             fig_tree = px.treemap(acct, path=['account'], values='total_pnl', title='Top accounts PnL Treemap')
             st.plotly_chart(fig_tree, use_container_width=True)
+            st.markdown("**Why this matters**: The treemap surfaces which accounts contribute most to aggregate PnL. Use it to detect concentration risk and identify accounts to profile further.")
 
     st.markdown('---')
 
@@ -177,8 +198,10 @@ def main():
         st.dataframe(acct_clusters.head(50))
         fig_c = px.histogram(acct_clusters, x='cluster', title='Cluster membership counts')
         st.plotly_chart(fig_c, use_container_width=True)
+        st.markdown("**Why this matters**: Clustering groups traders into behavioural archetypes (e.g., high-leverage low-win vs low-leverage high-win). This helps tailor risk rules and product offerings by cluster.")
         fig_sc = px.scatter(acct_clusters, x='mean_leverage', y='win_rate', color='cluster', size='total_trades', hover_name='account', title='Clusters: leverage vs win_rate')
         st.plotly_chart(fig_sc, use_container_width=True)
+        st.markdown("**Interpretation tip**: Clusters with high mean_leverage and low win_rate are high-risk and may benefit from leverage caps or guidance.")
     else:
         st.info('Clustering not available.')
 
@@ -191,6 +214,7 @@ def main():
         fi.columns = ['feature','importance']
         fig_fi = px.bar(fi, x='feature', y='importance', title='Feature importances')
         st.plotly_chart(fig_fi, use_container_width=True)
+        st.markdown("**Why this matters**: Feature importances show which variables drive next-day profitability predictions. For example, if sentiment `value` ranks highly, market sentiment materially informs short-term trader outcomes.")
         cr = model_results['report']
         cr_df = pd.DataFrame(cr).transpose()
         st.write('Classification report (test):')
@@ -207,6 +231,7 @@ def main():
                 roc_fig = px.area(x=fpr, y=tpr, title=f'ROC curve (AUC={auc:.3f})', labels={'x':'FPR','y':'TPR'})
                 roc_fig.add_shape(type='line', x0=0, x1=1, y0=0, y1=1, line=dict(dash='dash'))
                 st.plotly_chart(roc_fig, use_container_width=True)
+                st.markdown("**Why this matters**: ROC AUC summarises predictive discrimination; higher values mean the model better separates profitable vs non-profitable next days. Use probabilities for risk-threshold rules rather than raw classifications.")
         except Exception:
             pass
     else:
@@ -220,6 +245,34 @@ def main():
     the_insights = ins.generate_insights(daily, acct_clusters=acct_clusters, model_results=model_results)
     for s in the_insights:
         st.write('- ' + s)
+
+    st.markdown('---')
+    st.header('Output charts & tables')
+    st.markdown('Download CSV snapshots of key outputs:')
+    # daily CSV already provided above — add clusters and model test set
+    if acct_clusters is not None:
+        csv_acct = acct_clusters.to_csv(index=False).encode('utf-8')
+        st.download_button('Download account clusters CSV', csv_acct, file_name='account_clusters.csv', mime='text/csv')
+    if model_results is not None:
+        X_test = model_results.get('X_test')
+        y_test = model_results.get('y_test')
+        y_prob = model_results.get('y_prob')
+        if X_test is not None and y_test is not None:
+            df_test = X_test.copy()
+            df_test['y_test'] = y_test.values
+            if y_prob is not None:
+                df_test['y_prob'] = y_prob
+            csv_test = df_test.to_csv(index=False).encode('utf-8')
+            st.download_button('Download model test set CSV', csv_test, file_name='model_test_set.csv', mime='text/csv')
+
+    st.markdown('---')
+    st.header('Write-up (methodology, insights, recommendations)')
+    try:
+        with open('writeup.md', 'r', encoding='utf-8') as f:
+            writeup = f.read()
+            st.markdown(writeup)
+    except Exception:
+        st.info('Write-up not found. See README.md for a summary.')
 
 
 if __name__ == '__main__':
